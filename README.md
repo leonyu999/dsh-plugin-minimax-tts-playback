@@ -9,13 +9,13 @@
 在 dsh 的「添加插件」对话框中粘贴本仓库地址（推荐固定到完整 commit，可获得后续更新能力）：
 
 ```text
-https://github.com/leonyu999/dsh-plugin-minimax-tts-playback#<40位完整commit>
+https://github.com/leonyu999/dsh-plugin-minimax-tts-playback#b8808a6ffce9cb7773c950435c4b94865c4e5d00
 ```
 
 或使用 CLI：
 
 ```text
-dsh plugin --profile <profile名> add "https://github.com/leonyu999/dsh-plugin-minimax-tts-playback#<40位完整commit>"
+dsh plugin --profile <profile名> add "git+ssh://git@github.com/leonyu999/dsh-plugin-minimax-tts-playback.git#b8808a6ffce9cb7773c950435c4b94865c4e5d00"
 ```
 
 安装成功后重启 / 刷新浏览器生效。依赖项（`@deepseek-ai/dsh-credentials` 等）会自动从 npm registry 解析，中国大陆网络可把「安装源」选为「中国大陆镜像源」。
