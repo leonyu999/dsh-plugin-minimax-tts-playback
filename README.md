@@ -47,6 +47,8 @@ node --test test/   # 单元测试（无需真实 Key，全部使用 mock）
 
 本地联调可直接用绝对路径安装本目录（「添加插件」对话框或 CLI 均接受绝对路径）。
 
+> **包名即模块 id**：`client.js` 中 `__ModuleLoader__.load({ id })` 的 `id` 必须与 `package.json` 的 `name` 完全一致。宿主按 profile 里安装时的包名生成 boot 图行，脚本注册的 id 对不上就会报 `loaded without registering "<包名>" via __ModuleLoader__.load`。本地目录安装是 `link:` 软链，之后改包名 profile 里的键不会跟着变——若改了包名，请在插件管理器中移除后重新添加，再刷新浏览器。
+
 ## 回滚
 
 在插件管理器中移除 `dsh-plugin-minimax-tts-playback`。残留只有浏览器 `localStorage['minimax-tts.muted']`，无害。
