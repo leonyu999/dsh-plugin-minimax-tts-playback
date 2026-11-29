@@ -221,3 +221,212 @@ test('every speak branch response carries cache-control: no-store', async () => 
     assert.equal(res.headers.get('cache-control'), 'no-store')
   } finally { server.close() }
 })
+
+// ---------------------------------------------------------------------------
+// Single-flight in-flight merging and quota semantics
+// (change: fix-tts-concurrent-replay-billing). The 50 ms synthesis delay is
+// what puts the concurrent requests inside the in-flight window.
+// ---------------------------------------------------------------------------
+
+const twoMessages = [
+  { type: 'assistant/message', data: { message: { id: 'a', content: [{ type: 'text', text: '第一条回复' }] } } },
+  { type: 'assistant/message', data: { message: { id: 'b', content: [{ type: 'text', text: '第二条回复' }] } } },
+]
+
+test('three concurrent same-key requests share one synthesis', async () => {
+  let syntheses = 0
+  const deps = makeDeps({
+    events: [{ type: 'assistant/message', data: { message: { id: 'm', content: [{ type: 'text', text: '回复内容' }] } } }],
+    synthesize: async () => {
+      syntheses++
+      await new Promise(resolve => setTimeout(resolve, 50))
+      return { url: 'https://cdn.example/shared.mp3', usageCharacters: 9 }
+    },
+  })
+  const { server, port, request } = await startServer(createSpeakHandler(deps))
+  try {
+    const responses = await Promise.all([0, 1, 2].map(() => request(post(port, { sessionId: 's', messageId: 'm', auto: false }))))
+    assert.equal(syntheses, 1, 'one provider call for the whole in-flight group')
+    for (const res of responses) {
+      assert.equal(res.status, 200)
+      assert.deepEqual(res.json, { ok: true, url: 'https://cdn.example/shared.mp3', cached: false })
+    }
+  } finally { server.close() }
+})
+
+test('concurrent requests with different cache keys synthesize independently', async () => {
+  let syntheses = 0
+  const deps = makeDeps({
+    events: twoMessages,
+    synthesize: async () => {
+      const n = ++syntheses
+      await new Promise(resolve => setTimeout(resolve, 50))
+      return { url: `https://cdn.example/v${n}.mp3` }
+    },
+  })
+  const { server, port, request } = await startServer(createSpeakHandler(deps))
+  try {
+    const [ra, rb] = await Promise.all([
+      request(post(port, { sessionId: 's', messageId: 'a', auto: false })),
+      request(post(port, { sessionId: 's', messageId: 'b', auto: false })),
+    ])
+    assert.equal(syntheses, 2, 'different keys never merge')
+    assert.equal(ra.json.ok, true)
+    assert.equal(rb.json.ok, true)
+    assert.notEqual(ra.json.url, rb.json.url)
+  } finally { server.close() }
+})
+
+test('waiters receive the leader’s provider error; the key clears for a retry', async () => {
+  const { ProviderError } = await import('../src/provider.mjs')
+  let syntheses = 0
+  const deps = makeDeps({
+    events: [{ type: 'assistant/message', data: { message: { id: 'm', content: [{ type: 'text', text: '回复内容' }] } } }],
+    synthesize: async () => {
+      syntheses++
+      await new Promise(resolve => setTimeout(resolve, 50))
+      if (syntheses === 1) throw new ProviderError(1004)
+      return { url: 'https://cdn.example/retry.mp3' }
+    },
+  })
+  const { server, port, request } = await startServer(createSpeakHandler(deps))
+  try {
+    const [r1, r2] = await Promise.all([
+      request(post(port, { sessionId: 's', messageId: 'm', auto: false })),
+      request(post(port, { sessionId: 's', messageId: 'm', auto: false })),
+    ])
+    for (const res of [r1, r2]) {
+      assert.equal(res.status, 502)
+      assert.equal(res.json.code, 'provider-error')
+      assert.equal(res.json.providerCode, 1004, 'waiters see the leader’s error')
+    }
+    const r3 = await request(post(port, { sessionId: 's', messageId: 'm', auto: false }))
+    assert.equal(r3.json.ok, true)
+    assert.equal(syntheses, 2, 'the failed key left the in-flight table, so synthesis ran again')
+  } finally { server.close() }
+})
+
+test('after an in-flight group completes, the next same-key request hits the cache', async () => {
+  let syntheses = 0
+  const deps = makeDeps({
+    events: [{ type: 'assistant/message', data: { message: { id: 'm', content: [{ type: 'text', text: '回复内容' }] } } }],
+    synthesize: async () => {
+      syntheses++
+      await new Promise(resolve => setTimeout(resolve, 50))
+      return { url: 'https://cdn.example/shared.mp3' }
+    },
+  })
+  const { server, port, request } = await startServer(createSpeakHandler(deps))
+  try {
+    await Promise.all([
+      request(post(port, { sessionId: 's', messageId: 'm', auto: false })),
+      request(post(port, { sessionId: 's', messageId: 'm', auto: false })),
+    ])
+    const third = await request(post(port, { sessionId: 's', messageId: 'm', auto: false }))
+    assert.deepEqual(third.json, { ok: true, url: 'https://cdn.example/shared.mp3', cached: true })
+    assert.equal(syntheses, 1, 'the flight’s cache write serves the follow-up request')
+  } finally { server.close() }
+})
+
+test('five concurrent same-key requests do not exhaust a limit-1 window', async () => {
+  const limiter = new RateLimiter({ limit: 1 })
+  let syntheses = 0
+  const deps = makeDeps({
+    events: [{ type: 'assistant/message', data: { message: { id: 'm', content: [{ type: 'text', text: '回复内容' }] } } }],
+    limiter,
+    synthesize: async () => {
+      syntheses++
+      await new Promise(resolve => setTimeout(resolve, 50))
+      return { url: 'https://cdn.example/shared.mp3' }
+    },
+  })
+  const { server, port, request } = await startServer(createSpeakHandler(deps))
+  try {
+    // The leader holds the window's one slot; joiners must pass without a
+    // stamp of their own or the merged group would be refused as a whole.
+    const responses = await Promise.all([0, 1, 2, 3, 4].map(() => request(post(port, { sessionId: 's', messageId: 'm', auto: false }))))
+    for (const res of responses) assert.equal(res.status, 200)
+    assert.equal(syntheses, 1)
+  } finally { server.close() }
+})
+
+test('a provider-error synthesis returns its rate-limit slot', async () => {
+  const { ProviderError } = await import('../src/provider.mjs')
+  const limiter = new RateLimiter({ limit: 1 })
+  const deps = makeDeps({
+    events: twoMessages,
+    limiter,
+    synthesize: async params => {
+      if (params.text === '第一条回复') throw new ProviderError(1004)
+      return { url: 'https://cdn.example/ok.mp3' }
+    },
+  })
+  const { server, port, request } = await startServer(createSpeakHandler(deps))
+  try {
+    const failed = await request(post(port, { sessionId: 's', messageId: 'a', auto: false }))
+    assert.equal(failed.status, 502)
+    const next = await request(post(port, { sessionId: 's', messageId: 'b', auto: false }))
+    assert.equal(next.status, 200, 'the failure released its slot instead of wedging the window')
+  } finally { server.close() }
+})
+
+test('a transport failure (non-ProviderError) also returns its slot', async () => {
+  const limiter = new RateLimiter({ limit: 1 })
+  const deps = makeDeps({
+    events: twoMessages,
+    limiter,
+    synthesize: async params => {
+      if (params.text === '第一条回复') throw new TypeError('boom')
+      return { url: 'https://cdn.example/ok.mp3' }
+    },
+  })
+  const { server, port, request } = await startServer(createSpeakHandler(deps))
+  try {
+    const failed = await request(post(port, { sessionId: 's', messageId: 'a', auto: false }))
+    assert.equal(failed.status, 502)
+    assert.equal(failed.json.code, 'provider-error')
+    assert.equal('providerCode' in failed.json, false)
+    const next = await request(post(port, { sessionId: 's', messageId: 'b', auto: false }))
+    assert.equal(next.status, 200)
+  } finally { server.close() }
+})
+
+test('a no-api-key failure also returns its slot and warns once', async () => {
+  const limiter = new RateLimiter({ limit: 1 })
+  const deps = makeDeps({ events: twoMessages, limiter, apiKey: '' })
+  const { server, port, request } = await startServer(createSpeakHandler(deps))
+  try {
+    const first = await request(post(port, { sessionId: 's', messageId: 'a', auto: false }))
+    assert.equal(first.status, 409)
+    assert.equal(first.json.code, 'no-api-key')
+    const second = await request(post(port, { sessionId: 's', messageId: 'b', auto: false }))
+    assert.equal(second.status, 409, 'reaching key resolution again proves the slot was returned, not 429')
+    const warns = deps.logger.lines.filter(([level]) => level === 'warn')
+    assert.equal(warns.length, 1, 'the warn-once flag survives the single-flight refactor')
+  } finally { server.close() }
+})
+
+test('fresh:true joins an in-flight synthesis instead of re-billing', async () => {
+  // Intentional decision (design D4 of fix-tts-concurrent-replay-billing):
+  // `fresh` exists for the audio.onerror retry, and reusing a same-key
+  // synthesis that is already in flight beats paying for a second call.
+  let syntheses = 0
+  const deps = makeDeps({
+    events: [{ type: 'assistant/message', data: { message: { id: 'm', content: [{ type: 'text', text: '回复内容' }] } } }],
+    synthesize: async () => {
+      syntheses++
+      await new Promise(resolve => setTimeout(resolve, 50))
+      return { url: 'https://cdn.example/shared.mp3' }
+    },
+  })
+  const { server, port, request } = await startServer(createSpeakHandler(deps))
+  try {
+    const [plain, fresh] = await Promise.all([
+      request(post(port, { sessionId: 's', messageId: 'm', auto: false })),
+      request(post(port, { sessionId: 's', messageId: 'm', auto: false, fresh: true })),
+    ])
+    assert.equal(syntheses, 1, 'the fresh request joined the flight')
+    assert.equal(fresh.json.url, plain.json.url)
+    assert.equal(fresh.json.cached, false)
+  } finally { server.close() }
+})

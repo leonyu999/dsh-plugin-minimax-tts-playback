@@ -325,14 +325,19 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------------
     // ReplayButton — the assistant-actions entry (conversation.chat.assistant-
     // actions). Idle click speaks explicitly (mute has no say); while playing
-    // the same button stops. Load errors retry once with `fresh: true`.
+    // or with a synthesis in flight, the same button stops/cancels (design D3
+    // of fix-tts-concurrent-replay-billing). Load errors retry once with
+    // `fresh: true`.
     // ---------------------------------------------------------------------------
     function ReplayButton({ messageId, speak, player: audio, t }) {
       const [playing, setPlaying] = React.useState(false)
+      const [pending, setPending] = React.useState(false) // request in flight, audio not started yet
       const [error, setError] = React.useState(null)
       const alive = React.useRef(true)
       const retried = React.useRef(false)
       const errorTimer = React.useRef(null)
+      const pendingRef = React.useRef(false) // synchronous in-flight guard: renders lag behind two rapid clicks
+      const seqRef = React.useRef(0) // latest issued request; an outcome applies only while its seq is still the latest
 
       React.useEffect(() => () => {
         alive.current = false
@@ -356,9 +361,25 @@ window.__ModuleLoader__.load({
       }, [t])
 
       const request = React.useCallback((auto, fresh) => {
+        // Already in flight: the click path turns a busy button into a cancel,
+        // so this guard only backstops double entry in one event turn.
+        if (pendingRef.current) return
         setError(null)
+        // Each request carries a sequence number; only the latest one may
+        // apply its outcome. A cancel advances the counter, so a cancelled
+        // request that settles later — even after a re-click issued a newer
+        // request — is dropped whole: no play, no error, no state writes.
+        const seq = ++seqRef.current
+        pendingRef.current = true
+        setPending(true)
         Promise.resolve(speak(messageId, auto, fresh)).then(result => {
           if (!alive.current) return
+          // Cancelled while in flight: drop the outcome — no play, no error.
+          // The host still finishes and caches the synthesis, so the next
+          // click replays from cache without a second bill.
+          if (seq !== seqRef.current) return
+          pendingRef.current = false
+          setPending(false)
           if (result && result.ok) {
             audio.play(result.url, messageId)
             return
@@ -368,7 +389,11 @@ window.__ModuleLoader__.load({
           const silentForAuto = code === 'skipped-empty' || code === 'skipped-not-live' || code === 'session-not-live'
           if (!(auto && silentForAuto)) showError(code)
         }).catch(() => {
-          if (alive.current && !auto) showError('network')
+          if (!alive.current) return
+          if (seq !== seqRef.current) return
+          pendingRef.current = false
+          setPending(false)
+          if (!auto) showError('network')
         })
       }, [audio, messageId, showError, speak])
 
@@ -394,7 +419,10 @@ window.__ModuleLoader__.load({
         })
       }, [messageId, request])
 
-      const label = playing ? t('replay.playing') : t('replay.idle')
+      // In flight reads as "playing" (same pulse, same accessible name): to
+      // the user both mean "this is about to speak — click to stop/cancel".
+      const busy = playing || pending
+      const label = busy ? t('replay.playing') : t('replay.idle')
       return h(
         'span',
         { className: 'mtt-replay' },
@@ -402,12 +430,19 @@ window.__ModuleLoader__.load({
           label,
           h('button', {
             type: 'button',
-            className: `mtt-iconbtn${playing ? ' mtt-playing' : ''}`,
+            className: `mtt-iconbtn${busy ? ' mtt-playing' : ''}`,
             'aria-label': label,
-            'aria-pressed': playing ? 'true' : 'false',
+            'aria-pressed': busy ? 'true' : 'false',
             onClick: () => {
-              if (playing) {
+              if (busy) {
+                // Stop playback, or cancel an in-flight synthesis; failure to
+                // reset here would strand the button in the playing look.
+                // Advancing the sequence is the cancel: the in-flight request
+                // no longer carries the latest number, so its outcome is dropped.
+                seqRef.current++
                 audio.stop()
+                pendingRef.current = false
+                setPending(false)
               } else {
                 request(false, false)
               }

@@ -1,10 +1,13 @@
 /**
- * The `POST /plugins/minimax-tts/speak` route handler factory (design D2/D4/D6).
- * Branch order is fixed by the tasks: connection rejection → 405 on non-POST →
+ * The `POST /plugins/minimax-tts/speak` route handler factory (design D2/D4/D6;
+ * single-flight and quota semantics per fix-tts-concurrent-replay-billing
+ * design D1/D2). Branch order: connection rejection → 405 on non-POST →
  * bounded body read → wire validation → session lookup → message text →
- * cleaning → live check (auto only) → rate limit → cache (fresh skips) →
- * synthesis. Every response carries `cache-control: no-store`; the API key
- * never reaches a response body, log line, or error message.
+ * cleaning → live check (auto only) → single-flight join (same-key waiters
+ * answer here, without touching the limiter) → rate limit → cache (`fresh`
+ * skips) → synthesis (leader only). Every response carries
+ * `cache-control: no-store`; the API key never reaches a response body, log
+ * line, or error message.
  * @module minimax-tts-playback/route
  */
 
@@ -28,6 +31,25 @@ function sendMethodNotAllowed(res) {
   res.statusCode = 405
   res.setHeader('allow', 'POST')
   res.end()
+}
+
+/** Marker thrown when credential resolution finds no usable key (responds 409). */
+class MissingApiKeyError extends Error {
+  constructor() {
+    super('no MiniMax API key is configured on the host')
+    this.name = 'MissingApiKeyError'
+  }
+}
+
+/** Map a synthesis failure — leader and joiners share one error instance — to its wire response. */
+function sendSpeakFailure(res, error) {
+  if (error instanceof MissingApiKeyError) {
+    sendJson(res, 409, { ok: false, code: 'no-api-key', message: 'no MiniMax API key is configured on the host' })
+  } else if (error instanceof ProviderError) {
+    sendJson(res, 502, { ok: false, code: 'provider-error', providerCode: error.providerCode, message: 'speech provider reported an error' })
+  } else {
+    sendJson(res, 502, { ok: false, code: 'provider-error', message: 'speech synthesis request failed' })
+  }
 }
 
 /** Collect a bounded request body; null past the ceiling (stream drained). */
@@ -81,6 +103,34 @@ export function parseSpeakBody(text) {
 export function createSpeakHandler(deps) {
   const { connection, sessions, live, limiter, cache, synthesize, resolveApiKey, resolveBaseUrl, config, logger } = deps
   let warnedNoApiKey = false
+  // Single-flight table (design D1): cache key → the leader's `runSynthesis`
+  // promise, cleared on settle so a failure never wedges later requests.
+  const inFlight = new Map()
+
+  // The unit a single-flight group shares: resolve the credential, call the
+  // provider once, write the cache. It never answers the wire — the handler
+  // maps the shared result (or the shared error instance) for leader and
+  // joiners alike.
+  async function runSynthesis(key, bounded) {
+    // Credentials are resolved per operation; an absent key is a request-time failure.
+    const apiKey = await resolveApiKey()
+    if (typeof apiKey !== 'string' || apiKey === '') {
+      if (!warnedNoApiKey) {
+        warnedNoApiKey = true
+        logger?.warn?.('minimax-tts: no MiniMax API key resolved; speech playback stays unavailable until one is configured')
+      }
+      throw new MissingApiKeyError()
+    }
+    const result = await synthesize(
+      { model: config.model, text: bounded, voiceId: config.voiceId, speed: config.speed, vol: config.vol, pitch: config.pitch, languageBoost: config.languageBoost },
+      apiKey,
+      resolveBaseUrl(),
+      config.requestTimeoutMs,
+    )
+    cache.set(key, result.url)
+    return result
+  }
+
   return async function speakHandler(req, res) {
     // 1. The GUI trust fence answers every unauthenticated caller first.
     const rejection = connection.requestRejection(req)
@@ -137,14 +187,31 @@ export function createSpeakHandler(deps) {
       sendJson(res, 200, { ok: false, code: 'skipped-not-live', message: 'message did not commit in this process; history is not auto-spoken' })
       return
     }
-    // 9. Rate limit ahead of any provider work.
+    // 9. Single-flight join (design D1): while one synthesis per cache key is
+    // in flight, later same-key requests await that promise instead of
+    // billing a second provider call. The join runs ahead of the rate limiter
+    // on purpose: a joiner triggers no provider call, so it must get through
+    // even when the window is full, and the merged group occupies exactly one
+    // slot — the leader's (design D2).
+    const bounded = truncateAtSentence(cleaned, config.maxChars)
+    const key = cacheKey({ model: config.model, voiceId: config.voiceId, speed: config.speed, vol: config.vol, pitch: config.pitch, languageBoost: config.languageBoost, text: bounded })
+    const flight = inFlight.get(key)
+    if (flight !== undefined) {
+      try {
+        const shared = await flight
+        sendJson(res, 200, { ok: true, url: shared.url, cached: false })
+      } catch (error) {
+        sendSpeakFailure(res, error)
+      }
+      return
+    }
+    // 10. Rate limit ahead of any provider work; skip branches and joiners
+    // never reach here, so only synthesis leaders count.
     if (!limiter.tryAcquire()) {
       sendJson(res, 429, { ok: false, code: 'rate-limited', message: 'too many synthesis requests; retry later' })
       return
     }
-    // 10. Cache (a `fresh` request skips the read and replaces the entry).
-    const bounded = truncateAtSentence(cleaned, config.maxChars)
-    const key = cacheKey({ model: config.model, voiceId: config.voiceId, speed: config.speed, vol: config.vol, pitch: config.pitch, languageBoost: config.languageBoost, text: bounded })
+    // 11. Cache (a `fresh` request skips the read and replaces the entry).
     if (!fresh) {
       const hit = cache.get(key)
       if (hit.cached) {
@@ -153,35 +220,24 @@ export function createSpeakHandler(deps) {
         return
       }
     }
-    // 11. Credentials are resolved per operation; an absent key is a request-time failure.
-    const apiKey = await resolveApiKey()
-    if (typeof apiKey !== 'string' || apiKey === '') {
-      if (!warnedNoApiKey) {
-        warnedNoApiKey = true
-        logger?.warn?.('minimax-tts: no MiniMax API key resolved; speech playback stays unavailable until one is configured')
-      }
-      sendJson(res, 409, { ok: false, code: 'no-api-key', message: 'no MiniMax API key is configured on the host' })
-      return
-    }
-    // 12. Synthesize; provider and transport failures surface as provider-error.
+    // 12. Leader: one provider call per key, registered before the first await
+    // so concurrent same-key requests share it. Cleanup runs on settle, success
+    // or failure alike; `.then(clear, clear)` rather than `.finally(...)` — the
+    // latter returns a promise that re-throws the rejection with no handler.
+    const leader = runSynthesis(key, bounded)
+    inFlight.set(key, leader)
+    leader.then(() => inFlight.delete(key), () => inFlight.delete(key))
     let result
     try {
-      result = await synthesize(
-        { model: config.model, text: bounded, voiceId: config.voiceId, speed: config.speed, vol: config.vol, pitch: config.pitch, languageBoost: config.languageBoost },
-        apiKey,
-        resolveBaseUrl(),
-        config.requestTimeoutMs,
-      )
+      result = await leader
     } catch (error) {
-      if (error instanceof ProviderError) {
-        sendJson(res, 502, { ok: false, code: 'provider-error', providerCode: error.providerCode, message: 'speech provider reported an error' })
-      } else {
+      limiter.release() // a failed synthesis returns its slot (design D2)
+      if (!(error instanceof ProviderError) && !(error instanceof MissingApiKeyError)) {
         logger?.debug?.(`minimax-tts: synthesis attempt failed: ${error?.name ?? 'Error'}`)
-        sendJson(res, 502, { ok: false, code: 'provider-error', message: 'speech synthesis request failed' })
       }
+      sendSpeakFailure(res, error)
       return
     }
-    cache.set(key, result.url)
     logger?.info?.(`minimax-tts: synthesized ${sessionId}:${messageId} (${bounded.length} chars, usage_characters ${result.usageCharacters ?? 'unknown'})`)
     sendJson(res, 200, { ok: true, url: result.url, cached: false })
   }
