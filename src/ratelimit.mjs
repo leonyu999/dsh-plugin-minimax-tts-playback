@@ -49,6 +49,10 @@ export class RateLimiter {
    */
   release() {
     this.prune()
-    this.stamps.shift()
+    // The route acquires and releases synchronously around a cache lookup,
+    // so the stamp to return is the newest one — the one this request pushed.
+    // Dropping the oldest instead would leave this request's stamp in the
+    // window, so every cache hit would steal one slot from later real synthesis.
+    this.stamps.pop()
   }
 }

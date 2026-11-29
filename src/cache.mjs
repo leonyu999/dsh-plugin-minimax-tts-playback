@@ -1,7 +1,8 @@
 /**
- * Synthesis-result cache: key = sha256(model|voice|speed|pitch|text), LRU
- * eviction at a cap, TTL-based expiry. A config change (any voice parameter)
- * changes the key, so old entries can never be hit. Process restart clears
+ * Synthesis-result cache: key = sha256(model|voice|speed|vol|pitch|languageBoost|text),
+ * LRU eviction at a cap, TTL-based expiry. A config change (any voice
+ * parameter sent to the provider) changes the key, so old entries can never
+ * be hit. Process restart clears
  * the cache; a replay then synthesizes once more.
  * @module minimax-tts-playback/cache
  */
@@ -14,11 +15,11 @@ export const CACHE_TTL_MS = 20 * 60 * 60 * 1000
 
 /**
  * The cache identity of one synthesis request.
- * @param {{ model: string, voiceId: string, speed: number, pitch: number, text: string }} params - voice parameters and cleaned text.
+ * @param {{ model: string, voiceId: string, speed: number, vol: number, pitch: number, languageBoost: string, text: string }} params - voice parameters and cleaned text.
  * @returns {string} hex sha256 of the parameter tuple.
  */
-export function cacheKey({ model, voiceId, speed, pitch, text }) {
-  return createHash('sha256').update(`${model}|${voiceId}|${speed}|${pitch}|${text}`).digest('hex')
+export function cacheKey({ model, voiceId, speed, vol, pitch, languageBoost, text }) {
+  return createHash('sha256').update(`${model}|${voiceId}|${speed}|${vol}|${pitch}|${languageBoost}|${text}`).digest('hex')
 }
 
 /**

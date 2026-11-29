@@ -79,6 +79,9 @@ export async function synthesize(params, apiKey, baseUrl, timeoutMs) {
   if (typeof url !== 'string' || url === '') {
     throw new Error('speech provider response lacks an audio URL')
   }
+  if (!/^https?:\/\//i.test(url)) {
+    throw new Error('speech provider returned a non-http(s) audio URL')
+  }
   const usageCharacters = payload?.extra_info?.usage_characters
   return { url, usageCharacters: typeof usageCharacters === 'number' ? usageCharacters : undefined }
 }

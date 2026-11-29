@@ -144,7 +144,7 @@ export function createSpeakHandler(deps) {
     }
     // 10. Cache (a `fresh` request skips the read and replaces the entry).
     const bounded = truncateAtSentence(cleaned, config.maxChars)
-    const key = cacheKey({ model: config.model, voiceId: config.voiceId, speed: config.speed, pitch: config.pitch, text: bounded })
+    const key = cacheKey({ model: config.model, voiceId: config.voiceId, speed: config.speed, vol: config.vol, pitch: config.pitch, languageBoost: config.languageBoost, text: bounded })
     if (!fresh) {
       const hit = cache.get(key)
       if (hit.cached) {

@@ -3,13 +3,15 @@ import assert from 'node:assert/strict'
 import { cacheKey, SynthesisCache, CACHE_CAPACITY, CACHE_TTL_MS } from '../src/cache.mjs'
 
 test('cache key changes with every voice parameter (config change invalidates)', () => {
-  const base = { model: 'm', voiceId: 'v', speed: 1, pitch: 0, text: 't' }
+  const base = { model: 'm', voiceId: 'v', speed: 1, vol: 1, pitch: 0, languageBoost: 'auto', text: 't' }
   const key = cacheKey(base)
   assert.equal(cacheKey({ ...base }), key, 'same params → same key')
   assert.notEqual(cacheKey({ ...base, voiceId: 'other' }), key, 'voice change → new key')
   assert.notEqual(cacheKey({ ...base, model: 'hd' }), key)
   assert.notEqual(cacheKey({ ...base, speed: 1.3 }), key)
+  assert.notEqual(cacheKey({ ...base, vol: 2 }), key, 'volume change → new key (regression)')
   assert.notEqual(cacheKey({ ...base, pitch: 3 }), key)
+  assert.notEqual(cacheKey({ ...base, languageBoost: 'zh' }), key, 'language_boost change → new key (regression)')
   assert.notEqual(cacheKey({ ...base, text: 't2' }), key)
 })
 
