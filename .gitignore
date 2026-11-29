@@ -1,0 +1,14 @@
+# dependencies
+node_modules/
+
+# secrets — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS / build artifacts
+.DS_Store
+*.tgz
+*.tar.gz

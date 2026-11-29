@@ -1,0 +1,3 @@
+- insert:
+    - id: minimax-tts-playback
+      name: 'dsh-plugin-minimax-tts-playback'

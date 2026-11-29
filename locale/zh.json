@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MiniMax 语音播报",
+    "description": "使用 MiniMax 语音合成朗读已定稿的助手回复。在输入框工具栏增加全局静音开关，并在每条已定稿助手消息的操作行增加重播按钮。默认静音；静音时不产生任何合成请求。需要在宿主侧配置 MiniMax API Key。",
+    "detail": "docs/DETAIL.md"
+  }
+}

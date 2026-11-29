@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MiniMax speech playback",
+    "description": "Speaks finalized assistant replies aloud using MiniMax text-to-speech. Adds a persistent mute toggle to the composer toolbar and a replay control on every finalized assistant message. Muted by default; mute means zero synthesis requests. Requires a MiniMax API key configured on the host.",
+    "detail": "docs/DETAIL.md"
+  }
+}
