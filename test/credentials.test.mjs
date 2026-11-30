@@ -39,7 +39,7 @@ function makeDeps({ apiKey, resolveApiKey, synthesize, provider }) {
     synthesize: synthesizeFn,
     resolveApiKey: resolveApiKey ?? (async () => apiKey),
     resolveBaseUrl: () => 'http://base.invalid',
-    config: { model: 'm', voiceId: 'v', speed: 1, vol: 1, pitch: 0, languageBoost: 'auto', maxChars: 3000, requestTimeoutMs: 5000 },
+    config: { model: 'm', voiceId: { get: () => 'v' }, speed: { get: () => 1 }, vol: { get: () => 1 }, pitch: { get: () => 0 }, languageBoost: { get: () => 'auto' }, maxChars: 3000, requestTimeoutMs: 5000 },
     logger,
   }
 }

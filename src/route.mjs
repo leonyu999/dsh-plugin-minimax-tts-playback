@@ -86,6 +86,25 @@ export function parseSpeakBody(text) {
 }
 
 /**
+ * One plain snapshot of the five volatile voice parameters (design D2 of
+ * add-voice-settings-form): taken once per request before the cache key is
+ * built, then shared by the key and the provider call, so a form save landing
+ * between the two reads cannot poison the cache with a key from the old
+ * voice and audio from the new one.
+ * @param {{ voiceId: { get: () => string }, speed: { get: () => number }, vol: { get: () => number }, pitch: { get: () => number }, languageBoost: { get: () => string } }} config - plugin config with volatile voice params.
+ * @returns {{ voiceId: string, speed: number, vol: number, pitch: number, languageBoost: string }}
+ */
+export function voiceParams(config) {
+  return {
+    voiceId: config.voiceId.get(),
+    speed: config.speed.get(),
+    vol: config.vol.get(),
+    pitch: config.pitch.get(),
+    languageBoost: config.languageBoost.get(),
+  }
+}
+
+/**
  * Build the route handler.
  * @param {object} deps - injected host services and pure collaborators.
  * @param {{ requestRejection: (req: unknown) => 401 | 403 | undefined }} deps.connection - GUI trust fence.
@@ -96,7 +115,7 @@ export function parseSpeakBody(text) {
  * @param {(params: object, apiKey: string, baseUrl: string, timeoutMs: number) => Promise<{ url: string, usageCharacters?: number }>} deps.synthesize - provider call.
  * @param {() => Promise<string | undefined>} deps.resolveApiKey - credential resolution (Config `apiKeyRef`).
  * @param {() => string} deps.resolveBaseUrl - Config → env → default origin.
- * @param {{ model: string, voiceId: string, speed: number, vol: number, pitch: number, languageBoost: string, maxChars: number, requestTimeoutMs: number }} deps.config - resolved plugin config.
+ * @param {{ model: string, voiceId: { get: () => string }, speed: { get: () => number }, vol: { get: () => number }, pitch: { get: () => number }, languageBoost: { get: () => string }, maxChars: number, requestTimeoutMs: number }} deps.config - resolved plugin config; the five voice params are volatile and read per request through `voiceParams`.
  * @param {{ info?: (...args: unknown[]) => void, warn?: (...args: unknown[]) => void, debug?: (...args: unknown[]) => void }} deps.logger - host logger.
  * @returns {(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>} the route handler.
  */
@@ -110,8 +129,9 @@ export function createSpeakHandler(deps) {
   // The unit a single-flight group shares: resolve the credential, call the
   // provider once, write the cache. It never answers the wire — the handler
   // maps the shared result (or the shared error instance) for leader and
-  // joiners alike.
-  async function runSynthesis(key, bounded) {
+  // joiners alike. `params` is the request's voice snapshot (design D2 of
+  // add-voice-settings-form); it is not re-read here.
+  async function runSynthesis(key, bounded, params) {
     // Credentials are resolved per operation; an absent key is a request-time failure.
     const apiKey = await resolveApiKey()
     if (typeof apiKey !== 'string' || apiKey === '') {
@@ -122,7 +142,7 @@ export function createSpeakHandler(deps) {
       throw new MissingApiKeyError()
     }
     const result = await synthesize(
-      { model: config.model, text: bounded, voiceId: config.voiceId, speed: config.speed, vol: config.vol, pitch: config.pitch, languageBoost: config.languageBoost },
+      { model: config.model, text: bounded, voiceId: params.voiceId, speed: params.speed, vol: params.vol, pitch: params.pitch, languageBoost: params.languageBoost },
       apiKey,
       resolveBaseUrl(),
       config.requestTimeoutMs,
@@ -194,7 +214,10 @@ export function createSpeakHandler(deps) {
     // even when the window is full, and the merged group occupies exactly one
     // slot — the leader's (design D2).
     const bounded = truncateAtSentence(cleaned, config.maxChars)
-    const key = cacheKey({ model: config.model, voiceId: config.voiceId, speed: config.speed, vol: config.vol, pitch: config.pitch, languageBoost: config.languageBoost, text: bounded })
+    // One snapshot per request (design D2 of add-voice-settings-form): the
+    // key below and `runSynthesis`'s provider call share these exact values.
+    const params = voiceParams(config)
+    const key = cacheKey({ model: config.model, ...params, text: bounded })
     const flight = inFlight.get(key)
     if (flight !== undefined) {
       try {
@@ -224,7 +247,7 @@ export function createSpeakHandler(deps) {
     // so concurrent same-key requests share it. Cleanup runs on settle, success
     // or failure alike; `.then(clear, clear)` rather than `.finally(...)` — the
     // latter returns a promise that re-throws the rejection with no handler.
-    const leader = runSynthesis(key, bounded)
+    const leader = runSynthesis(key, bounded, params)
     inFlight.set(key, leader)
     leader.then(() => inFlight.delete(key), () => inFlight.delete(key))
     let result

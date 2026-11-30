@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { createSpeakHandler, MAX_BODY_BYTES } from '../src/route.mjs'
-import { SynthesisCache } from '../src/cache.mjs'
+import { createSpeakHandler, MAX_BODY_BYTES, voiceParams } from '../src/route.mjs'
+import { SynthesisCache, cacheKey } from '../src/cache.mjs'
 import { LiveSet } from '../src/live.mjs'
 import { RateLimiter } from '../src/ratelimit.mjs'
 
@@ -26,9 +26,23 @@ function startServer(handler) {
   })
 }
 
-/** The fake ctx: an in-memory session with canned events and pure collaborators. */
+/** The fake ctx: an in-memory session with canned events and pure collaborators.
+ * The five voice params are volatile (add-voice-settings-form): each is a
+ * `{ get }` cell reading through `voiceValues`, which a test may mutate between
+ * requests to simulate a form save on the plugin page. */
 function makeDeps({ session, events, apiKey = 'sk-test', synthesize, limiter, cache, live } = {}) {
   const logger = { lines: [], info: (...a) => logger.lines.push(['info', ...a]), warn: (...a) => logger.lines.push(['warn', ...a]), debug: (...a) => logger.lines.push(['debug', ...a]) }
+  const voiceValues = { voiceId: 'v', speed: 1, vol: 1, pitch: 0, languageBoost: 'auto' }
+  const config = {
+    model: 'm',
+    voiceId: { get: () => voiceValues.voiceId },
+    speed: { get: () => voiceValues.speed },
+    vol: { get: () => voiceValues.vol },
+    pitch: { get: () => voiceValues.pitch },
+    languageBoost: { get: () => voiceValues.languageBoost },
+    maxChars: 3000,
+    requestTimeoutMs: 5000,
+  }
   return {
     connection: { requestRejection: () => undefined },
     sessions: { get: id => (session === false ? undefined : { id, snapshotEvents: () => events ?? [] }) },
@@ -38,7 +52,8 @@ function makeDeps({ session, events, apiKey = 'sk-test', synthesize, limiter, ca
     synthesize: synthesize ?? (async () => ({ url: 'https://cdn.example/fresh.mp3', usageCharacters: 5 })),
     resolveApiKey: async () => apiKey,
     resolveBaseUrl: () => 'http://base.invalid',
-    config: { model: 'm', voiceId: 'v', speed: 1, vol: 1, pitch: 0, languageBoost: 'auto', maxChars: 3000, requestTimeoutMs: 5000 },
+    config,
+    voiceValues,
     logger,
   }
 }
@@ -428,5 +443,78 @@ test('fresh:true joins an in-flight synthesis instead of re-billing', async () =
     assert.equal(syntheses, 1, 'the fresh request joined the flight')
     assert.equal(fresh.json.url, plain.json.url)
     assert.equal(fresh.json.cached, false)
+  } finally { server.close() }
+})
+
+// ---------------------------------------------------------------------------
+// Volatile voice parameters (change: add-voice-settings-form). Each request
+// snapshots the five `{ get }` cells once, before the cache key is built; the
+// key and the provider call share that snapshot.
+// ---------------------------------------------------------------------------
+
+test('voiceParams reads each volatile field once into a plain snapshot', () => {
+  const reads = []
+  const config = {
+    voiceId: { get: () => { reads.push('voiceId'); return 'Chinese (Mandarin)_Warm_Bestie' } },
+    speed: { get: () => { reads.push('speed'); return 1.3 } },
+    vol: { get: () => { reads.push('vol'); return 2 } },
+    pitch: { get: () => { reads.push('pitch'); return -3 } },
+    languageBoost: { get: () => { reads.push('languageBoost'); return 'auto' } },
+  }
+  const snapshot = voiceParams(config)
+  assert.deepEqual(snapshot, { voiceId: 'Chinese (Mandarin)_Warm_Bestie', speed: 1.3, vol: 2, pitch: -3, languageBoost: 'auto' })
+  assert.deepEqual(reads.sort(), ['languageBoost', 'pitch', 'speed', 'voiceId', 'vol'], 'exactly one read per field')
+})
+
+test('a voice change between two requests re-keys the cache and re-synthesizes', async () => {
+  let syntheses = 0
+  const urls = []
+  const deps = makeDeps({
+    events: [{ type: 'assistant/message', data: { message: { id: 'm', content: [{ type: 'text', text: '回复内容' }] } } }],
+    synthesize: async params => {
+      syntheses++
+      urls.push({ voiceId: params.voiceId, url: `https://cdn.example/v${syntheses}.mp3` })
+      return { url: `https://cdn.example/v${syntheses}.mp3` }
+    },
+  })
+  const { server, port, request } = await startServer(createSpeakHandler(deps))
+  try {
+    const first = await request(post(port, { sessionId: 's', messageId: 'm', auto: false }))
+    assert.deepEqual(first.json, { ok: true, url: 'https://cdn.example/v1.mp3', cached: false })
+    // The plugin-page form save: the volatile cell's value flips before the
+    // second request, same message, same text.
+    deps.voiceValues.voiceId = 'Chinese (Mandarin)_News_Anchor'
+    const second = await request(post(port, { sessionId: 's', messageId: 'm', auto: false }))
+    assert.equal(syntheses, 2, 'the new voice missed the old voice’s cache entry')
+    assert.equal(second.json.cached, false)
+    assert.equal(second.json.ok, true)
+    assert.deepEqual(urls[1], { voiceId: 'Chinese (Mandarin)_News_Anchor', url: 'https://cdn.example/v2.mp3' }, 'the second synthesis carries the new voice')
+    // A third replay (still the new voice) hits the new voice's own entry.
+    const replayNewVoice = await request(post(port, { sessionId: 's', messageId: 'm', auto: false }))
+    assert.deepEqual(replayNewVoice.json, { ok: true, url: 'https://cdn.example/v2.mp3', cached: true })
+  } finally { server.close() }
+})
+
+test('snapshot consistency: the cache key is built from exactly what the provider received', async () => {
+  let captured = null
+  const deps = makeDeps({
+    events: [{ type: 'assistant/message', data: { message: { id: 'm', content: [{ type: 'text', text: '回复内容' }] } } }],
+    synthesize: async params => {
+      captured = params
+      return { url: 'https://cdn.example/snap.mp3' }
+    },
+  })
+  const { server, port, request } = await startServer(createSpeakHandler(deps))
+  try {
+    const res = await request(post(port, { sessionId: 's', messageId: 'm', auto: false }))
+    assert.equal(res.json.ok, true)
+    assert.notEqual(captured, null)
+    // Recompute the key from the provider-visible snapshot alone; the entry
+    // the leader wrote must be found under exactly that key.
+    const key = cacheKey({ model: captured.model, voiceId: captured.voiceId, speed: captured.speed, vol: captured.vol, pitch: captured.pitch, languageBoost: captured.languageBoost, text: captured.text })
+    assert.deepEqual(deps.cache.get(key), { cached: true, url: 'https://cdn.example/snap.mp3' })
+    // And a follow-up replay of the same message hits it as cached.
+    const replay = await request(post(port, { sessionId: 's', messageId: 'm', auto: false }))
+    assert.deepEqual(replay.json, { ok: true, url: 'https://cdn.example/snap.mp3', cached: true })
   } finally { server.close() }
 })
