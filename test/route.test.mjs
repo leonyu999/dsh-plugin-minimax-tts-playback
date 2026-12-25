@@ -44,7 +44,6 @@ function makeDeps({ session, events, apiKey = 'sk-test', synthesize, limiter, ca
     requestTimeoutMs: 5000,
   }
   return {
-    connection: { requestRejection: () => undefined },
     sessions: { get: id => (session === false ? undefined : { id, snapshotEvents: () => events ?? [] }) },
     live: live ?? new LiveSet(),
     limiter: limiter ?? new RateLimiter(),
@@ -64,17 +63,8 @@ const post = (port, body) => ({
   body: JSON.stringify(body),
 })
 
-test('unauthenticated request is rejected with 401/403 before any branch', async () => {
-  const deps = makeDeps({})
-  deps.connection = { requestRejection: () => 401 }
-  const { server, port, request } = await startServer(createSpeakHandler(deps))
-  try {
-    const res = await request(post(port, { sessionId: 's', messageId: 'm', auto: false }))
-    assert.equal(res.status, 401)
-    assert.equal(res.text, '')
-  } finally { server.close() }
-})
-
+// Route admission (401/403 for unauthenticated requests) is enforced by the
+// WebServer before this handler runs; these tests cover the handler's branches.
 test('GET returns 405 with Allow: POST', async () => {
   const { server, port, request } = await startServer(createSpeakHandler(makeDeps({})))
   try {

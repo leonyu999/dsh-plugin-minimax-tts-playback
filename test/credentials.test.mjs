@@ -31,7 +31,6 @@ function makeDeps({ apiKey, resolveApiKey, synthesize, provider }) {
     return { url: 'https://cdn.example/u.mp3', usageCharacters: 4 }
   })
   return {
-    connection: { requestRejection: () => undefined },
     sessions: { get: () => ({ id: 's', snapshotEvents: () => events }) },
     live: new LiveSet(),
     limiter: new RateLimiter(),

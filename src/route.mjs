@@ -1,11 +1,12 @@
 /**
  * The `POST /plugins/minimax-tts/speak` route handler factory (design D2/D4/D6;
  * single-flight and quota semantics per fix-tts-concurrent-replay-billing
- * design D1/D2). Branch order: connection rejection → 405 on non-POST →
- * bounded body read → wire validation → session lookup → message text →
- * cleaning → live check (auto only) → single-flight join (same-key waiters
- * answer here, without touching the limiter) → rate limit → cache (`fresh`
- * skips) → synthesis (leader only). Every response carries
+ * design D1/D2). WebServer admits the request (authentication and source
+ * checks) before this handler runs. Branch order: 405 on non-POST → bounded
+ * body read → wire validation → session lookup → message text → cleaning →
+ * live check (auto only) → single-flight join (same-key waiters answer here,
+ * without touching the limiter) → rate limit → cache (`fresh` skips) →
+ * synthesis (leader only). Every response carries
  * `cache-control: no-store`; the API key never reaches a response body, log
  * line, or error message.
  * @module minimax-tts-playback/route
@@ -107,7 +108,6 @@ export function voiceParams(config) {
 /**
  * Build the route handler.
  * @param {object} deps - injected host services and pure collaborators.
- * @param {{ requestRejection: (req: unknown) => 401 | 403 | undefined }} deps.connection - GUI trust fence.
  * @param {{ get: (id: string) => { snapshotEvents: () => readonly unknown[] } | undefined }} deps.sessions - session store.
  * @param {{ isLive: (sessionId: string, messageId: string) => boolean }} deps.live - committed-message set.
  * @param {{ tryAcquire: () => boolean, release: () => void }} deps.limiter - synthesis rate limit.
@@ -120,7 +120,7 @@ export function voiceParams(config) {
  * @returns {(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>} the route handler.
  */
 export function createSpeakHandler(deps) {
-  const { connection, sessions, live, limiter, cache, synthesize, resolveApiKey, resolveBaseUrl, config, logger } = deps
+  const { sessions, live, limiter, cache, synthesize, resolveApiKey, resolveBaseUrl, config, logger } = deps
   let warnedNoApiKey = false
   // Single-flight table (design D1): cache key → the leader's `runSynthesis`
   // promise, cleared on settle so a failure never wedges later requests.
@@ -152,19 +152,12 @@ export function createSpeakHandler(deps) {
   }
 
   return async function speakHandler(req, res) {
-    // 1. The GUI trust fence answers every unauthenticated caller first.
-    const rejection = connection.requestRejection(req)
-    if (rejection !== undefined) {
-      res.statusCode = rejection
-      res.end()
-      return
-    }
-    // 2. Only POST speaks.
+    // 1. Only POST speaks.
     if (req.method !== 'POST') {
       sendMethodNotAllowed(res)
       return
     }
-    // 3. Bounded body read.
+    // 2. Bounded body read.
     let text
     try {
       text = await readBoundedBody(req)
@@ -176,38 +169,38 @@ export function createSpeakHandler(deps) {
       sendJson(res, 413, { ok: false, code: 'payload-too-large', message: 'request body is too large' })
       return
     }
-    // 4. Wire validation.
+    // 3. Wire validation.
     const body = parseSpeakBody(text)
     if (body === null) {
       sendJson(res, 400, { ok: false, code: 'bad-request', message: 'body must be JSON with string sessionId, string messageId, boolean auto, optional boolean fresh' })
       return
     }
     const { sessionId, messageId, auto, fresh } = body
-    // 5. The session must exist in this process (a cold session cannot speak).
+    // 4. The session must exist in this process (a cold session cannot speak).
     const session = sessions.get(sessionId)
     if (session === undefined) {
       sendJson(res, 200, { ok: false, code: 'session-not-live', message: `session is not live in this process: ${sessionId}` })
       return
     }
-    // 6. The message must exist in the session log.
+    // 5. The message must exist in the session log.
     const raw = extractAssistantText(session.snapshotEvents(), messageId)
     if (raw === null) {
       sendJson(res, 404, { ok: false, code: 'message-not-found', message: `assistant message not found: ${messageId}` })
       return
     }
-    // 7. Cleaning; nothing speakable means no synthesis and no billing.
+    // 6. Cleaning; nothing speakable means no synthesis and no billing.
     const cleaned = preprocessMarkdown(raw)
     if (cleaned === '') {
       logger?.debug?.(`minimax-tts: skipped synthesis for ${sessionId}:${messageId} — 跳过：空文本`)
       sendJson(res, 200, { ok: false, code: 'skipped-empty', message: 'nothing speakable after cleaning' })
       return
     }
-    // 8. Auto requests must name a message this process saw commit.
+    // 7. Auto requests must name a message this process saw commit.
     if (auto && !live.isLive(sessionId, messageId)) {
       sendJson(res, 200, { ok: false, code: 'skipped-not-live', message: 'message did not commit in this process; history is not auto-spoken' })
       return
     }
-    // 9. Single-flight join (design D1): while one synthesis per cache key is
+    // 8. Single-flight join (design D1): while one synthesis per cache key is
     // in flight, later same-key requests await that promise instead of
     // billing a second provider call. The join runs ahead of the rate limiter
     // on purpose: a joiner triggers no provider call, so it must get through
@@ -228,13 +221,13 @@ export function createSpeakHandler(deps) {
       }
       return
     }
-    // 10. Rate limit ahead of any provider work; skip branches and joiners
+    // 9. Rate limit ahead of any provider work; skip branches and joiners
     // never reach here, so only synthesis leaders count.
     if (!limiter.tryAcquire()) {
       sendJson(res, 429, { ok: false, code: 'rate-limited', message: 'too many synthesis requests; retry later' })
       return
     }
-    // 11. Cache (a `fresh` request skips the read and replaces the entry).
+    // 10. Cache (a `fresh` request skips the read and replaces the entry).
     if (!fresh) {
       const hit = cache.get(key)
       if (hit.cached) {
@@ -243,7 +236,7 @@ export function createSpeakHandler(deps) {
         return
       }
     }
-    // 12. Leader: one provider call per key, registered before the first await
+    // 11. Leader: one provider call per key, registered before the first await
     // so concurrent same-key requests share it. Cleanup runs on settle, success
     // or failure alike; `.then(clear, clear)` rather than `.finally(...)` — the
     // latter returns a promise that re-throws the rejection with no handler.

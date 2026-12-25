@@ -21,8 +21,8 @@ import { createSpeakHandler } from './src/route.mjs'
 /** Cordis function-plugin name. */
 export const name = 'minimax-tts-playback'
 
-/** The route carrier, the trust fence, the session store, and credential resolution. */
-export const inject = ['webServer', 'connection', 'sessions', 'credentials']
+/** The route carrier, the session store, and credential resolution. */
+export const inject = ['webServer', 'sessions', 'credentials']
 
 /** Speech route served on the composition's webserver. */
 export const SPEAK_PATH = '/plugins/minimax-tts/speak'
@@ -73,7 +73,6 @@ export function apply(ctx, config) {
   }
 
   const handler = createSpeakHandler({
-    connection: ctx.connection,
     sessions: ctx.sessions,
     live,
     limiter,
@@ -84,5 +83,7 @@ export function apply(ctx, config) {
     config,
     logger: ctx.logger,
   })
-  ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: SPEAK_PATH, handler }), `minimax-tts: POST ${SPEAK_PATH}`)
+  // WebServer 在进入 handler 之前完成认证与来源检查；`auth: 'required'` 显式声明
+  // 该路由只接受已认证的浏览器 Peer（未认证请求由 WebServer 直接返回 401/403）。
+  ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: SPEAK_PATH, handler, auth: 'required' }), `minimax-tts: POST ${SPEAK_PATH}`)
 }
